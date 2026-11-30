@@ -1,0 +1,45 @@
+name: otel-collector
+version: 0.12.0
+commit_hash: ffded34b6
+uncommitted_changes: false
+jobs:
+- name: otel-collector
+  version: 159cc358ef4ef2733d1d0ac89d7102bdd0b0ee8a0eb4ad7ad9e71faad3545b8f
+  fingerprint: 159cc358ef4ef2733d1d0ac89d7102bdd0b0ee8a0eb4ad7ad9e71faad3545b8f
+  sha1: sha256:a91ec783aecf300e333fbd738c6c17fc7844e2e5b95fc52b9a0a45eca58e53f3
+  packages:
+  - otel-collector
+- name: otel-collector-windows
+  version: f5f69652cb28dac78c0c1bca51e562dbeb3d6c23a465f47732a0369cf1df5a8a
+  fingerprint: f5f69652cb28dac78c0c1bca51e562dbeb3d6c23a465f47732a0369cf1df5a8a
+  sha1: sha256:c090a7a56e7838348497cd04c6f5894764ec10101cce0d49afe0859126685b77
+  packages:
+  - otel-collector-windows
+packages:
+- name: golang-1.27-linux
+  version: 0bfb0224be90b70e2a6bdc7f355dc65ef1734d6813a9686e7fa63e4c2e4ee21b
+  fingerprint: 0bfb0224be90b70e2a6bdc7f355dc65ef1734d6813a9686e7fa63e4c2e4ee21b
+  sha1: sha256:6c998093815bb9a1538a4e730ac42382d5d04b6ea4036d77e1d25141bce6987f
+  dependencies: []
+- name: golang-1.27-windows
+  version: bf9ac6c0a2cfad3fc6264e1f6f69449c90598c39af015ec8825ace13e97cdd70
+  fingerprint: bf9ac6c0a2cfad3fc6264e1f6f69449c90598c39af015ec8825ace13e97cdd70
+  sha1: sha256:9aa56453bbb481b60df895114899ef1a65be8108ea7118de06e526fe3e96dbfc
+  dependencies: []
+- name: otel-collector
+  version: 23849cf8fb78df2d1a292ac8901e428590615781ff028ee2328b3c3abe9a548c
+  fingerprint: 23849cf8fb78df2d1a292ac8901e428590615781ff028ee2328b3c3abe9a548c
+  sha1: sha256:bf6a5c08a1c2e5e771f1db6841b98785ba13d0736e4434a235349cf764b7ec7d
+  dependencies:
+  - golang-1.27-linux
+- name: otel-collector-windows
+  version: 3663994f2a4f020cd0ee2c0467bea2fb063d77eb320dcb4b82919f7b5efa08e5
+  fingerprint: 3663994f2a4f020cd0ee2c0467bea2fb063d77eb320dcb4b82919f7b5efa08e5
+  sha1: sha256:fcf450de1c5a142848ed4fb5d626f3fb1f2db809bb486ed599d3d9e1d0f2a37c
+  dependencies:
+  - golang-1.27-windows
+license:
+  version: 4ae6931b32c1717b3671633b515c8fa60bd91c44e402ef7b9bc83d7e2a92e425
+  fingerprint: 4ae6931b32c1717b3671633b515c8fa60bd91c44e402ef7b9bc83d7e2a92e425
+  sha1: sha256:f1b863d681317c84d3d6639e3d54eb3445484d2f679979cb5aa9842b7b210182
+no_compression: false
