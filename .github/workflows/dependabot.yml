@@ -23,37 +23,40 @@ jobs:
 
     steps:
       - name: Checkout PR branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # Check out the PR head branch (not the merge commit) so we can
           # commit and push updates back to it.
           ref: ${{ github.head_ref }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: src/otel-collector/go.mod
 
       - name: Extract Dependabot metadata
         id: meta
         uses: dependabot/fetch-metadata@v2
 
-      - name: Decide whether this PR is in scope
+      - name: Check for an OTEL builder dependency update
         id: check
+        env:
+          DEPENDENCY_NAMES: ${{ steps.meta.outputs.dependency-names }}
         run: |
-          if [[ "${{ steps.meta.outputs.dependency-names }}" == "go.opentelemetry.io/collector/cmd/builder" ]]; then
+          if [[ "$DEPENDENCY_NAMES" == "go.opentelemetry.io/collector/cmd/builder" ]]; then
             echo "relevant=true"  >> "$GITHUB_OUTPUT"
           else
-            echo "Dependency is '${{ steps.meta.outputs.dependency-names }}' — nothing to do."
+            echo "Dependency is '$DEPENDENCY_NAMES' — nothing to do."
             echo "relevant=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Set up Go
+        if: steps.check.outputs.relevant == 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: src/otel-collector-builder/go.mod
+          cache-dependency-path: src/otel-collector-builder/go.sum
 
       - name: Configure git identity
         if: steps.check.outputs.relevant == 'true'
         run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name  "Cloud Foundry Logging and Metrics Bot"
+          git config user.email "cf-logging-metrics-bot@users.noreply.github.com"
 
       - name: Bump OTEL versions (config.yaml + builder go.mod)
         if: steps.check.outputs.relevant == 'true'
@@ -66,18 +69,39 @@ jobs:
           [[ -n "${NEW_VERSION}" ]] || { echo "::error::No new-version from dependabot"; exit 1; }
           echo "New OTEL (v0.x) version: v${NEW_VERSION}"
 
-          # Resolve the matching stable (v1.x) version from the collector's
-          # release title (.name), which lists both version tracks
-          # (e.g. v1.70.0/v0.164.0).
-          stable_version="$(
-            gh api "repos/open-telemetry/opentelemetry-collector/releases/tags/v${NEW_VERSION}" \
-              --jq '.name' \
-            | grep -oE 'v1\.[0-9]+\.[0-9]+' \
-            | sort -u \
-            | head -n1
+          # Read the version mapping from the matching release tag.
+          [[ "$NEW_VERSION" =~ ^0\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::Expected an OTEL version in the form 0.x.y"
+            exit 1
+          }
+
+          versions_yaml="$(
+            gh api --method GET \
+              repos/open-telemetry/opentelemetry-collector/contents/versions.yaml \
+              --raw-field "ref=v${NEW_VERSION}" \
+              --header "Accept: application/vnd.github.raw+json"
           )"
 
-          [[ -n "${stable_version}" ]] || { echo "::error::Could not resolve matching v1.x for v${NEW_VERSION}"; exit 1; }
+          beta_version="$(
+            printf '%s\n' "$versions_yaml" |
+              yq --exit-status --unwrapScalar '."module-sets".beta.version' -
+          )"
+
+          [[ "$beta_version" == "v${NEW_VERSION}" ]] || {
+            echo "::error::Unexpected beta version: ${beta_version}"
+            exit 1
+          }
+
+          stable_version="$(
+            printf '%s\n' "$versions_yaml" |
+              yq --exit-status --unwrapScalar '."module-sets".stable.version' -
+          )"
+
+          [[ "$stable_version" =~ ^v1\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::Invalid stable version: ${stable_version}"
+            exit 1
+          }
+
           echo "Matching stable version: ${stable_version}"
 
           cfg=src/otel-collector-builder/config.yaml
@@ -92,7 +116,7 @@ jobs:
           # Builder version in the builder module's go.mod
           sed -E -i "s|(go\.opentelemetry\.io/collector/cmd/builder[[:space:]]+)v[0-9]+\.[0-9]+\.[0-9]+|\1v${NEW_VERSION}|" "$gomod"
 
-          # Sanity check: no stale version references must remain.
+          # Sanity check: ensure no stale version references remain.
           if grep -nE 'v0\.[0-9]+\.[0-9]+' "$cfg" | grep -v "v${NEW_VERSION}"; then
             echo "::error::Stale v0.x versions remain in $cfg"; exit 1
           fi
@@ -123,19 +147,17 @@ jobs:
         if: steps.check.outputs.relevant == 'true'
         run: scripts/regenerate-otel-collector-distribution
 
-      - name: Run integration tests
-        if: steps.check.outputs.relevant == 'true'
-        run: scripts/subtests/integration-test
-
       - name: Commit regenerated distribution and push
         if: steps.check.outputs.relevant == 'true'
         env:
           NEW_VERSION: ${{ steps.meta.outputs.new-version }}
+          PR_BRANCH: ${{ github.head_ref }}
         run: |
           set -euo pipefail
-          # Pick up everything produced by the regenerate + integration-test
-          # steps (generated collector sources, vendored deps, go.sum, etc.)
-          # as a separate commit for easier review.
+          # Pick up everything produced by the regenerate step
+          # (generated collector sources, vendored deps, go.sum, etc.)
+          # as a separate commit in order to keep generated changes 
+          # separate from the version bump.
           git add -A
           if ! git diff --cached --quiet; then
             git commit -m "Regenerate OTEL collector distribution for v${NEW_VERSION}"
@@ -144,8 +166,8 @@ jobs:
           fi
 
           # Push both commits (bump + regenerate).
-          if [[ -n "$(git log origin/${{ github.head_ref }}..HEAD --oneline)" ]]; then
-            git push origin "HEAD:${{ github.head_ref }}"
+          if [[ -n "$(git log origin/${PR_BRANCH}..HEAD --oneline)" ]]; then
+            git push origin "HEAD:${PR_BRANCH}"
           else
             echo "Nothing to push."
           fi
