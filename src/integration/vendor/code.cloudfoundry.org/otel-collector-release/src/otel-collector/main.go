@@ -17,7 +17,7 @@ func main() {
 	info := component.BuildInfo{
 		Command:     "otelcol-cf",
 		Description: "OpenTelemetry Collector for CloudFoundry",
-		Version:     "0.12.0",
+		Version:     "0.12.1",
 	}
 
 	set := otelcol.CollectorSettings{
