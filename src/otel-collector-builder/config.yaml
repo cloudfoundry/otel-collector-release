@@ -2,7 +2,7 @@ dist:
   module: code.cloudfoundry.org/otel-collector-release/src/otel-collector
   name: otelcol-cf
   description: OpenTelemetry Collector for CloudFoundry
-  otelcol_version: 0.162.0
+  otelcol_version: 0.167.0
   output_path: ../otel-collector
   version: 0.12.1
 exporters:
