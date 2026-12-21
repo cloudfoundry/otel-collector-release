@@ -21,14 +21,17 @@ type AddrConfig struct {
 
 	// Transport defines the type of transport protocol used. Allowed protocols are "tcp", "tcp4" (IPv4-only),
 	// "tcp6" (IPv6-only), "udp", "udp4" (IPv4-only), "udp6" (IPv6-only), "ip", "ip4" (IPv4-only),
-	// "ip6" (IPv6-only), "unix", "unixgram", "unixpacket" and "npipe" (Windows named pipes, Windows-only).
+	// "ip6" (IPv6-only), "unix", "unixgram", "unixpacket", "npipe" (Windows named pipes, Windows-only)
+	// and "vsock" (VM sockets, Linux-only). For vsock, the endpoint must be in the form "cid:port".
+	// The "vsock" transport is experimental and requires the `pkg.confignet.vsockTransportEnabled` feature gate.
 	Transport TransportType `mapstructure:"transport,omitempty"`
 
 	// prevent unkeyed literal initialization
 	_ struct{}
 }
 
-// NewDefaultAddrConfig returns a new AddrConfig with default values consistent with the annotations in the schema.
+// NewDefaultAddrConfig returns a new AddrConfig with its default values applied.
+// Prefer this over an empty struct literal so default changes stay in sync automatically.
 func NewDefaultAddrConfig() AddrConfig {
 	return AddrConfig{
 		DialerConfig: NewDefaultDialerConfig(),
@@ -44,7 +47,8 @@ type DialerConfig struct {
 	_ struct{}
 }
 
-// NewDefaultDialerConfig returns a new DialerConfig with default values consistent with the annotations in the schema.
+// NewDefaultDialerConfig returns a new DialerConfig with its default values applied.
+// Prefer this over an empty struct literal so default changes stay in sync automatically.
 func NewDefaultDialerConfig() DialerConfig {
 	return DialerConfig{}
 }
@@ -65,7 +69,8 @@ type TCPAddrConfig struct {
 	_ struct{}
 }
 
-// NewDefaultTCPAddrConfig returns a new TCPAddrConfig with default values consistent with the annotations in the schema.
+// NewDefaultTCPAddrConfig returns a new TCPAddrConfig with its default values applied.
+// Prefer this over an empty struct literal so default changes stay in sync automatically.
 func NewDefaultTCPAddrConfig() TCPAddrConfig {
 	return TCPAddrConfig{
 		DialerConfig: NewDefaultDialerConfig(),

@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"go.opentelemetry.io/collector/internal/statusutil"
+	"go.opentelemetry.io/collector/pdata/pprofile/pprofileotlp"
 	"go.opentelemetry.io/collector/receiver/otlpreceiver/internal/errors"
 	"go.opentelemetry.io/collector/receiver/otlpreceiver/internal/logs"
 	"go.opentelemetry.io/collector/receiver/otlpreceiver/internal/metrics"
@@ -125,6 +126,11 @@ func handleProfiles(resp http.ResponseWriter, req *http.Request, profilesReceive
 		return
 	}
 
+	if err := pprofileotlp.ValidateDevelopmentVersion(req.Header.Values(pprofileotlp.DevelopmentVersionHeader)); err != nil {
+		writeError(resp, enc, err, http.StatusBadRequest)
+		return
+	}
+
 	body, ok := readAndCloseBody(resp, req, enc)
 	if !ok {
 		return
@@ -185,6 +191,11 @@ func writeError(w http.ResponseWriter, encoder encoder, err error, statusCode in
 	s, ok := status.FromError(err)
 	if ok {
 		statusCode = errors.GetHTTPStatusCodeFromStatus(s)
+		// The details of a status returned by the pipeline can originate from the backend of an
+		// exporter, so they are not trusted: protojson expands nested google.protobuf.Any details
+		// recursively, so encoding a crafted status for a JSON client can exhaust the memory of
+		// the collector. Details beyond the limits are reduced to their type.
+		s = statusutil.BoundDetails(s)
 	} else {
 		s = statusutil.NewStatusFromMsgAndHTTPCode(err.Error(), statusCode)
 	}

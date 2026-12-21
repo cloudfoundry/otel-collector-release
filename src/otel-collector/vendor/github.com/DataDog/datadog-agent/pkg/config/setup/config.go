@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"go.yaml.in/yaml/v2"
+	"go.yaml.in/yaml/v3"
 
 	cloudauthconfig "github.com/DataDog/datadog-agent/comp/core/delegatedauth/api/cloudauth/config"
 	"github.com/DataDog/datadog-agent/comp/core/delegatedauth/common"
@@ -29,6 +29,7 @@ import (
 	pkgconfigenv "github.com/DataDog/datadog-agent/pkg/config/env"
 	pkgconfigmodel "github.com/DataDog/datadog-agent/pkg/config/model"
 	"github.com/DataDog/datadog-agent/pkg/config/setup/constants"
+	"github.com/DataDog/datadog-agent/pkg/config/setup/generatedsettings"
 	"github.com/DataDog/datadog-agent/pkg/config/structure"
 	pkgfips "github.com/DataDog/datadog-agent/pkg/fips"
 	"github.com/DataDog/datadog-agent/pkg/util/log"
@@ -37,8 +38,6 @@ import (
 )
 
 const (
-	megaByte = 1024 * 1024
-
 	// DefaultRuntimePoliciesDir is the default policies directory used by the runtime security module
 	DefaultRuntimePoliciesDir = "/etc/datadog-agent/runtime-security.d"
 
@@ -92,9 +91,6 @@ var (
 	StartTime = time.Now()
 )
 
-// List of integrations allowed to be configured by RC by default
-var defaultAllowedRCIntegrations = []string{}
-
 // Listeners helps unmarshalling `listeners` config param
 type Listeners struct {
 	Name             string `mapstructure:"name"`
@@ -120,36 +116,6 @@ const (
 	Logs string = "logs"
 )
 
-// commonConfigComponents are the config components that are used by all agents, and in particular serverless.
-// Components should only be added here if they are reachable by the serverless agent.
-// Otherwise directly add the configs to initCoreAgentFull in common_settings.go.
-var commonConfigComponents = []func(pkgconfigmodel.Setup){
-	agent,
-	fips,
-	dogstatsd,
-	forwarder,
-	aggregator,
-	serializer,
-	serverless,
-	setupAPM,
-	OTLP,
-	setupMultiRegionFailover,
-	telemetry,
-	autoconfig,
-	remoteconfig,
-	logsagent,
-	containerSyspath,
-	containerd,
-	cri,
-	kubernetes,
-	cloudfoundry,
-	debugging,
-	vector,
-	podman,
-	fleet,
-	autoscaling,
-}
-
 // InitConfigObjects initializes the global config objects use across the code. This should never be called anywhere
 // but from the main.
 func InitConfigObjects() {
@@ -157,7 +123,7 @@ func InitConfigObjects() {
 	SetDatadog(create.NewConfig("datadog"))          // nolint: forbidigo // legitimate use of SetDatadog
 	SetSystemProbe(create.NewConfig("system-probe")) // nolint: forbidigo // legitimate use of SetDatadog
 
-	// Configuration defaults, should only be logic-free calls to BindEnvAndSetDefault / BindEnv / SetDefault
+	// This calls the generate code from the schema to declare the configuration (name, defaults, env vars, ...)
 	initConfig()
 
 	// Post-init fixups, custom logic to tweak certain settings
@@ -171,42 +137,11 @@ func InitConfigObjects() {
 // InitConfig initializes the config defaults on a config used by all agents
 // (in particular more than just the serverless agent).
 func InitConfig(config pkgconfigmodel.Setup) {
-	// -------------------------------------------------------------
-	// NOTE: Do not add more BindEnvAndSetDefault calls to this file
-	// Add them to common_settings.go instead
-	// -------------------------------------------------------------
-
 	// Settings that are shared in common between serverless and the full agent, split up by feature / product
-	initCommonConfigComponents(config)
+	generatedsettings.InitCommonBase(config)
 	// Settings just for the full agent in general
-	initCoreAgentFull(config)
-	// Settings associated with a feature / product that only appear in the full agent, not in serverless
-	initFullAgentOnlyComponents(config)
+	generatedsettings.InitCoreAgentFull(config)
 
-	additionalAgentSetup(config)
-}
-
-// settings shared by full agent and serverless
-func initCommonConfigComponents(config pkgconfigmodel.Setup) {
-	for _, f := range commonConfigComponents {
-		f(config)
-	}
-}
-
-// settings that are only initialized by the full agent, not serverless
-func initFullAgentOnlyComponents(config pkgconfigmodel.Setup) {
-	comps := []func(pkgconfigmodel.Setup){
-		setupProcesses,
-		setupPrivateActionRunner,
-		remoteflags,
-		anomalyDetection,
-	}
-	for _, f := range comps {
-		f(config)
-	}
-}
-
-func additionalAgentSetup(_ pkgconfigmodel.Setup) {
 	processesAddOverrideOnce.Do(func() {
 		pkgconfigmodel.AddOverrideFunc(loadProcessTransforms)
 	})
@@ -315,145 +250,6 @@ func Merge(configPaths []string, config pkgconfigmodel.Config) error {
 	return nil
 }
 
-func findUnknownKeys(config pkgconfigmodel.Config) []string {
-	var unknownKeys []string
-	knownKeys := config.GetKnownKeysLowercased()
-	loadedKeys := config.AllKeysLowercased()
-	for _, loadedKey := range loadedKeys {
-		if _, found := knownKeys[loadedKey]; !found {
-			nestedValue := false
-			// If a value is within a known key it is considered known.
-			for knownKey := range knownKeys {
-				if strings.HasPrefix(loadedKey, knownKey+".") {
-					nestedValue = true
-					break
-				}
-			}
-			if !nestedValue {
-				unknownKeys = append(unknownKeys, loadedKey)
-			}
-		}
-	}
-	return unknownKeys
-}
-
-func findUnexpectedUnicode(config pkgconfigmodel.Config) []string {
-	messages := make([]string, 0)
-	checkAndRecordString := func(str string, prefix string) {
-		if res := FindUnexpectedUnicode(str); len(res) != 0 {
-			for _, detected := range res {
-				msg := fmt.Sprintf("%s - Unexpected unicode %s codepoint '%U' detected at byte position %v", prefix, detected.reason, detected.codepoint, detected.position)
-				messages = append(messages, msg)
-			}
-		}
-	}
-
-	var visitElement func(string, interface{})
-	visitElement = func(key string, element interface{}) {
-		switch elementValue := element.(type) {
-		case string:
-			checkAndRecordString(elementValue, fmt.Sprintf("For key '%s', configuration value string '%s'", key, elementValue))
-		case []string:
-			for _, s := range elementValue {
-				checkAndRecordString(s, fmt.Sprintf("For key '%s', configuration value string '%s'", key, s))
-			}
-		case []interface{}:
-			for _, listItem := range elementValue {
-				visitElement(key, listItem)
-			}
-		}
-	}
-
-	allKeys := config.AllKeysLowercased()
-	for _, key := range allKeys {
-		checkAndRecordString(key, fmt.Sprintf("Configuration key string '%s'", key))
-		if unknownValue := config.Get(key); unknownValue != nil {
-			visitElement(key, unknownValue)
-		}
-	}
-
-	return messages
-}
-
-func findUnknownEnvVars(config pkgconfigmodel.Config, environ []string, additionalKnownEnvVars []string) []string {
-	var unknownVars []string
-
-	knownVars := map[string]struct{}{
-		// these variables are used by the agent, but not via the Config struct,
-		// so must be listed separately.
-		"DD_INSIDE_CI":      {},
-		"DD_PROXY_HTTP":     {},
-		"DD_PROXY_HTTPS":    {},
-		"DD_PROXY_NO_PROXY": {},
-		// these variables are used by serverless, but not via the Config struct
-		"DD_AAS_DOTNET_EXTENSION_VERSION":          {},
-		"DD_AAS_EXTENSION_VERSION":                 {},
-		"DD_AAS_JAVA_EXTENSION_VERSION":            {},
-		"DD_AGENT_PIPE_NAME":                       {},
-		"DD_API_KEY_SECRET_ARN":                    {},
-		"DD_APM_FLUSH_DEADLINE_MILLISECONDS":       {},
-		"DD_APPSEC_ENABLED":                        {},
-		"DD_AZURE_APP_SERVICES":                    {},
-		"DD_DOGSTATSD_ARGS":                        {},
-		"DD_DOGSTATSD_PATH":                        {},
-		"DD_DOGSTATSD_WINDOWS_PIPE_NAME":           {},
-		"DD_DOTNET_TRACER_HOME":                    {},
-		"DD_EXTENSION_PATH":                        {},
-		"DD_FLUSH_TO_LOG":                          {},
-		"DD_KMS_API_KEY":                           {},
-		"DD_INTEGRATIONS":                          {},
-		"DD_INTERNAL_NATIVE_LOADER_PATH":           {},
-		"DD_INTERNAL_PROFILING_NATIVE_ENGINE_PATH": {},
-		"DD_LOGS_INJECTION":                        {},
-		"DD_MERGE_XRAY_TRACES":                     {},
-		"DD_PROFILER_EXCLUDE_PROCESSES":            {},
-		"DD_PROFILING_LOG_DIR":                     {},
-		"DD_RUNTIME_METRICS_ENABLED":               {},
-		"DD_SERVERLESS_APPSEC_ENABLED":             {},
-		"DD_SERVERLESS_FLUSH_STRATEGY":             {},
-		"DD_SERVICE":                               {},
-		"DD_TRACE_AGENT_ARGS":                      {},
-		"DD_TRACE_AGENT_PATH":                      {},
-		"DD_TRACE_AGENT_URL":                       {},
-		"DD_TRACE_LOG_DIRECTORY":                   {},
-		"DD_TRACE_LOG_PATH":                        {},
-		"DD_TRACE_METRICS_ENABLED":                 {},
-		"DD_TRACE_PIPE_NAME":                       {},
-		"DD_TRACE_TRANSPORT":                       {},
-		"DD_VERSION":                               {},
-		// this variable is used by the Kubernetes leader election mechanism
-		"DD_POD_NAME": {},
-		// this variable is used by tracers
-		"DD_INSTRUMENTATION_TELEMETRY_ENABLED": {},
-		// these variables are used by source code integration
-		"DD_GIT_COMMIT_SHA":     {},
-		"DD_GIT_REPOSITORY_URL": {},
-		// signals whether or not ADP is enabled (deprecated)
-		"DD_ADP_ENABLED": {},
-		// trace-loader socket file descriptors
-		"DD_APM_NET_RECEIVER_FD":  {},
-		"DD_APM_UNIX_RECEIVER_FD": {},
-		"DD_OTLP_CONFIG_GRPC_FD":  {},
-	}
-	for _, key := range config.GetEnvVars() {
-		knownVars[key] = struct{}{}
-	}
-	for _, key := range additionalKnownEnvVars {
-		knownVars[key] = struct{}{}
-	}
-
-	for _, equality := range environ {
-		key := strings.SplitN(equality, "=", 2)[0]
-		if !strings.HasPrefix(key, "DD_") {
-			continue
-		}
-		if _, known := knownVars[key]; !known {
-			unknownVars = append(unknownVars, key)
-		}
-	}
-	return unknownVars
-}
-
 func useHostEtc(config pkgconfigmodel.Config) {
 	if pkgconfigenv.IsContainerized() && pathExists("/host/etc") {
 		if !config.GetBool("ignore_host_etc") {
@@ -483,7 +279,7 @@ func checkConflictingOptions(config pkgconfigmodel.Config) error {
 }
 
 // LoadDatadog reads config files and initializes config with decrypted secrets
-func LoadDatadog(config pkgconfigmodel.Config, secretResolver secrets.Component, delegatedAuthComp delegatedauth.Component, additionalEnvVars []string) error {
+func LoadDatadog(config pkgconfigmodel.Config, secretResolver secrets.Component, delegatedAuthComp delegatedauth.Component) error {
 	// Feature detection running in a defer func as it always  need to run (whether config load has been successful or not)
 	// Because some Agents (e.g. trace-agent) will run even if config file does not exist
 	defer func() {
@@ -493,7 +289,7 @@ func LoadDatadog(config pkgconfigmodel.Config, secretResolver secrets.Component,
 		pkgconfigmodel.ApplyOverrideFuncs(config)
 	}()
 
-	err := loadCustom(config, additionalEnvVars)
+	err := loadCustom(config)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			return log.Warnf("Error loading config: %v (check config file permissions for dd-agent user)", err)
@@ -508,10 +304,7 @@ func LoadDatadog(config pkgconfigmodel.Config, secretResolver secrets.Component,
 		return err
 	}
 
-	// Configure delegated auth after secrets are resolved but before other components initialize
-	// Cloud provider detection happens automatically within the delegatedauth component
-	// Use a background context since LoadDatadog doesn't take a context parameter.
-	// The context is still useful for cancellation during cloud provider detection and initial API key fetch.
+	// Configure delegated auth after secrets are resolved but before other components initialize.
 	if err := configureDelegatedAuth(context.Background(), config, delegatedAuthComp); err != nil {
 		log.Errorf("Failed to configure delegated authentication: %v. Agent will continue without delegated auth.", err)
 	}
@@ -575,87 +368,55 @@ func configureDelegatedAuth(ctx context.Context, config pkgconfigmodel.Config, d
 		// region itself once detection picks AWS.
 	}
 
+	startupCtx := ctx
+	cancelStartup := func() {}
+	if timeout := config.GetInt("delegated_auth.startup_timeout_secs"); timeout > 0 {
+		startupCtx, cancelStartup = context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	}
+	defer cancelStartup()
+
 	// Scan all registered prefixes to find which ones have delegated auth enabled
-	for _, section := range delegatedAuthKeys {
+	for _, section := range generatedsettings.DelegatedAuthKeys {
 		// Check if org_uuid is set for this prefix
-		orgUUID := config.GetString(section.delegatedAuthPath + ".org_uuid")
+		orgUUID := config.GetString(section.DelegatedAuthPath + ".org_uuid")
 		if orgUUID == "" {
 			continue
 		}
 
-		log.Infof("Configuring delegated authentication for '%s'", section.description)
+		log.Infof("Configuring delegated authentication for '%s'", section.Description)
 
-		// Call AddInstance - the component auto-initializes on the first call
-		// Config and ProviderConfig are only used on the first call
-		err := delegatedAuthComp.AddInstance(ctx, delegatedauth.InstanceParams{
-			Config:          config,
-			ProviderConfig:  providerConfig,
-			OrgUUID:         orgUUID,
-			RefreshInterval: config.GetInt(section.delegatedAuthPath + ".refresh_interval_mins"),
-			APIKeyConfigKey: section.apiKeyPath,
+		err := delegatedAuthComp.AddInstance(startupCtx, delegatedauth.InstanceParams{
+			Config:            config,
+			ProviderConfig:    providerConfig,
+			OrgUUID:           orgUUID,
+			RefreshInterval:   config.GetInt(section.DelegatedAuthPath + ".refresh_interval_mins"),
+			APIKeyConfigKey:   section.APIKeyPath,
+			AllowAsyncStartup: section.APIKeyPath == "api_key",
 		})
 		if err != nil {
-			log.Errorf("Failed to configure delegated auth for '%s': %v", section.description, err)
+			log.Errorf("Failed to configure delegated auth for '%s': %v", section.Description, err)
 		}
 	}
 
-	return nil
-}
+	// Register directives embedded in the supported additional endpoint settings.
+	configureAdditionalEndpointsDelegatedAuth(startupCtx, config, delegatedAuthComp, providerConfig)
+	configureListShapeAdditionalEndpointsDelegatedAuth(startupCtx, config, delegatedAuthComp, providerConfig)
 
-// bindDelegatedAuthConfig binds all delegated authentication configuration keys for a given prefix.
-// This utility function allows any config prefix that has an api_key to also support delegated_auth configuration.
-//
-// Parameters:
-//   - config: The config object to bind keys to
-//   - prefix: The config prefix (e.g., "" for global, "logs_config" for logs, "apm_config" for APM)
-//
-// Example usage:
-//
-//	bindDelegatedAuthConfig(config, "")             // For global api_key
-//	bindDelegatedAuthConfig(config, "logs_config")  // For logs_config.api_key
-//	bindDelegatedAuthConfig(config, "apm_config")   // For apm_config.api_key
-func bindDelegatedAuthConfig(config pkgconfigmodel.Setup, prefix string) {
-	// Build the config key prefix
-	var configPrefix string
-	if prefix == "" {
-		configPrefix = "delegated_auth"
-	} else {
-		configPrefix = prefix + ".delegated_auth"
-	}
-
-	// Bind all delegated auth config keys
-	config.BindEnvAndSetDefault(configPrefix+".org_uuid", "")
-	config.BindEnvAndSetDefault(configPrefix+".refresh_interval_mins", 60)
-	config.BindEnvAndSetDefault(configPrefix+".provider", "")
-
-	// Provider-specific configuration (nested under provider name)
-	config.BindEnvAndSetDefault(configPrefix+".aws.region", "")
+	return ctx.Err()
 }
 
 // LoadSystemProbe reads config files and initializes config with decrypted secrets for system-probe
-func LoadSystemProbe(config pkgconfigmodel.Config, additionalKnownEnvVars []string) error {
-	return loadCustom(config, additionalKnownEnvVars)
+func LoadSystemProbe(config pkgconfigmodel.Config) error {
+	return loadCustom(config)
 }
 
 // loadCustom reads config into the provided config object
-func loadCustom(config pkgconfigmodel.Config, additionalKnownEnvVars []string) error {
+func loadCustom(config pkgconfigmodel.Config) error {
 	log.Info("Starting to load the configuration")
 	if err := config.ReadInConfig(); err != nil {
 		return err
 	}
-
-	for _, key := range findUnknownKeys(config) {
-		log.Warnf("Unknown key in config file: %v", key)
-	}
-
-	for _, v := range findUnknownEnvVars(config, os.Environ(), additionalKnownEnvVars) {
-		log.Warnf("Unknown environment variable: %v", v)
-	}
-
-	for _, warningMsg := range findUnexpectedUnicode(config) {
-		log.Warnf("%s", warningMsg)
-	}
-
+	config.Validate()
 	return nil
 }
 
@@ -833,7 +594,7 @@ func resolveSecrets(config pkgconfigmodel.Config, secretResolver secrets.Compone
 		// updating it.
 		yamlConf, err := yaml.Marshal(config.AllSettings())
 		if err != nil {
-			return fmt.Errorf("unable to marshal configuration to YAML to decrypt secrets: %v", err)
+			return fmt.Errorf("unable to marshal configuration to YAML to decrypt secrets: %w", err)
 		}
 
 		secretResolver.SubscribeToChanges(func(handle, settingOrigin string, settingPath []string, _, newValue any) {
@@ -869,9 +630,8 @@ func configAssignAtPath(config pkgconfigmodel.Config, settingPath []string, newV
 	// `kubernetes_node_annotations_as_tags`, etc. Since these arbitrary keys can
 	// contain a '.' character, we are unable to use the standard `config.Set` method.
 	// Instead, we remove trailing elements from the end of the path until we find a known
-	// config field, retrieve the compound object at that point, and then use the trailing
-	// elements to figure out how to modify that particular object, before setting it back
-	// on the config.
+	// config field, then modify the compound object at that point through config.SetWithLock,
+	// using the trailing elements to find the value to replace.
 	//
 	// Example with the follow configuration:
 	//
@@ -891,10 +651,10 @@ func configAssignAtPath(config pkgconfigmodel.Config, settingPath []string, newV
 	//
 	// This function will effectively do:
 	//
-	// var original map[string][]string = config.Get('process_config.additional_endpoints')
-	// var slice []string               = original['http://url.com']
-	// slice[0] = 'password'
-	// config.Set('process_config.additional_endpoints', original)
+	// config.SetWithLock('process_config.additional_endpoints', SourceSecret, func(original, _) {
+	//     original['http://url.com'][0] = 'password'
+	//     return original, true
+	// })
 
 	trailingElements := make([]string, 0, len(settingPath))
 	// copy the path and hold onto the original, useful for error messages
@@ -915,66 +675,68 @@ func configAssignAtPath(config pkgconfigmodel.Config, settingPath []string, newV
 	}
 	slices.Reverse(trailingElements)
 
-	// retrieve the config value at the known field
-	startingValue := config.Get(settingName)
-	iterateValue := startingValue
-	// iterate down until we find the final object that we are able to modify
-	for k, elem := range trailingElements {
-		switch modifyValue := iterateValue.(type) {
-		case map[string]interface{}:
-			if k == len(trailingElements)-1 {
-				// if we reached the final object, modify it directly by assigning the newValue parameter
-				modifyValue[elem] = newValue
-			} else {
-				// otherwise iterate inside that compound object
-				iterateValue = modifyValue[elem]
-			}
-		case map[interface{}]interface{}:
-			if k == len(trailingElements)-1 {
-				// use integer key when it exists in map to avoid mixing string and integer keys (e.g., "2" and 2)
-				if index, err := strconv.Atoi(elem); err == nil {
-					if _, exists := modifyValue[index]; exists {
-						modifyValue[index] = newValue
-						continue
-					}
+	var updateErr error
+	config.SetWithLock(settingName, pkgconfigmodel.SourceSecret, func(startingValue interface{}, _ pkgconfigmodel.Source) (interface{}, bool) {
+		iterateValue := startingValue
+		// Iterate down until we find the final object that we are able to modify.
+		for k, elem := range trailingElements {
+			switch modifyValue := iterateValue.(type) {
+			case map[string]interface{}:
+				if k == len(trailingElements)-1 {
+					modifyValue[elem] = newValue
+				} else {
+					iterateValue = modifyValue[elem]
 				}
-				modifyValue[elem] = newValue
-			} else {
-				iterateValue = modifyValue[elem]
+			case map[interface{}]interface{}:
+				if k == len(trailingElements)-1 {
+					if index, err := strconv.Atoi(elem); err == nil {
+						if _, exists := modifyValue[index]; exists {
+							modifyValue[index] = newValue
+							continue
+						}
+					}
+					modifyValue[elem] = newValue
+				} else {
+					iterateValue = modifyValue[elem]
+				}
+			case []string:
+				index, err := strconv.Atoi(elem)
+				if err != nil {
+					updateErr = err
+					return nil, false
+				}
+				if index >= len(modifyValue) {
+					updateErr = fmt.Errorf("index out of range %d >= %d", index, len(modifyValue))
+					return nil, false
+				}
+				if k == len(trailingElements)-1 {
+					modifyValue[index] = fmt.Sprintf("%s", newValue)
+				} else {
+					iterateValue = modifyValue[index]
+				}
+			case []interface{}:
+				index, err := strconv.Atoi(elem)
+				if err != nil {
+					updateErr = err
+					return nil, false
+				}
+				if index >= len(modifyValue) {
+					updateErr = fmt.Errorf("index out of range %d >= %d", index, len(modifyValue))
+					return nil, false
+				}
+				if k == len(trailingElements)-1 {
+					modifyValue[index] = newValue
+				} else {
+					iterateValue = modifyValue[index]
+				}
+			default:
+				updateErr = fmt.Errorf("cannot assign to setting '%s' of type %T", settingPath, iterateValue)
+				return nil, false
 			}
-		case []string:
-			index, err := strconv.Atoi(elem)
-			if err != nil {
-				return err
-			}
-			if index >= len(modifyValue) {
-				return fmt.Errorf("index out of range %d >= %d", index, len(modifyValue))
-			}
-			if k == len(trailingElements)-1 {
-				modifyValue[index] = fmt.Sprintf("%s", newValue)
-			} else {
-				iterateValue = modifyValue[index]
-			}
-		case []interface{}:
-			index, err := strconv.Atoi(elem)
-			if err != nil {
-				return err
-			}
-			if index >= len(modifyValue) {
-				return fmt.Errorf("index out of range %d >= %d", index, len(modifyValue))
-			}
-			if k == len(trailingElements)-1 {
-				modifyValue[index] = newValue
-			} else {
-				iterateValue = modifyValue[index]
-			}
-		default:
-			return fmt.Errorf("cannot assign to setting '%s' of type %T", settingPath, iterateValue)
 		}
-	}
-
-	config.Set(settingName, startingValue, pkgconfigmodel.SourceSecret)
-	return nil
+		return startingValue, true
+	})
+	return updateErr
 }
 
 // envVarAreSetAndNotEqual returns true if two given variables are set in environment and are not equal.
@@ -1085,6 +847,15 @@ func toggleDefaultPayloads(config pkgconfigmodel.Config) {
 func applyInfrastructureModeOverrides(config pkgconfigmodel.Config) {
 	infraMode := config.GetString("infrastructure_mode")
 
+	// A value outside the declared set applies no mode override and carries no
+	// `infra_mode` mark on the payloads, so report it rather than letting a typo
+	// look like a working configuration. Other readers of the raw setting still
+	// see the typo, so this does not claim the Agent behaves as `full`.
+	if infraMode != "" && !constants.IsKnownInfraMode(infraMode) {
+		log.Warnf("invalid value for 'infrastructure_mode': %q, expected one of %v",
+			infraMode, constants.KnownInfraModes)
+	}
+
 	// Apply legacy alias: copy values from legacy key to integration.additional
 	// Legacy `allowed_additional_checks` -> `integration.additional`
 	if legacyAdditional := config.GetStringSlice("allowed_additional_checks"); len(legacyAdditional) > 0 {
@@ -1092,13 +863,13 @@ func applyInfrastructureModeOverrides(config pkgconfigmodel.Config) {
 		config.Set("integration.additional", combined, pkgconfigmodel.SourceAgentRuntime)
 	}
 
-	if infraMode == "end_user_device" {
+	if infraMode == constants.InfraModeEndUserDevice {
 		// Enable features for end_user_device mode
 		config.Set("process_config.process_collection.enabled", true, pkgconfigmodel.SourceInfraMode)
 		config.Set("software_inventory.enabled", true, pkgconfigmodel.SourceInfraMode)
 		config.Set("notable_events.enabled", true, pkgconfigmodel.SourceInfraMode)
 		config.Set("logon_duration.enabled", true, pkgconfigmodel.SourceInfraMode)
-	} else if infraMode == "none" {
+	} else if infraMode == constants.InfraModeNone {
 		// Disable integrations (no host metrics collection)
 		config.Set("integration.enabled", false, pkgconfigmodel.SourceInfraMode)
 		// Avoid detailed ECS task metadata collection when not collecting infrastructure.
@@ -1148,30 +919,6 @@ func ComputeDataPlaneStopTimeout(config pkgconfigmodel.Config) {
 	config.Set("data_plane.stop_timeout", sum, pkgconfigmodel.SourceDefault)
 }
 
-func bindEnvAndSetLogsConfigKeys(config pkgconfigmodel.Setup, prefix string) {
-	config.BindEnvAndSetDefault(prefix+"logs_dd_url", "") // Send the logs to a proxy. Must respect format '<HOST>:<PORT>' and '<PORT>' to be an integer
-	config.BindEnvAndSetDefault(prefix+"dd_url", "")
-	config.BindEnvAndSetDefault(prefix+"additional_endpoints", []map[string]interface{}{})
-	config.BindEnvAndSetDefault(prefix+"use_compression", true)
-	config.BindEnvAndSetDefault(prefix+"compression_kind", constants.DefaultLogCompressionKind)
-	config.BindEnvAndSetDefault(prefix+"zstd_compression_level", constants.DefaultZstdCompressionLevel) // Default level for the zstd algorithm
-	config.BindEnvAndSetDefault(prefix+"compression_level", 6)                                          // Default level for the gzip algorithm
-	config.BindEnvAndSetDefault(prefix+"batch_wait", constants.DefaultBatchWait)
-	config.BindEnvAndSetDefault(prefix+"connection_reset_interval", 0) // in seconds, 0 means disabled
-	config.BindEnvAndSetDefault(prefix+"logs_no_ssl", false)
-	config.BindEnvAndSetDefault(prefix+"batch_max_concurrent_send", constants.DefaultBatchMaxConcurrentSend)
-	config.BindEnvAndSetDefault(prefix+"batch_max_content_size", constants.DefaultBatchMaxContentSize)
-	config.BindEnvAndSetDefault(prefix+"batch_max_size", constants.DefaultBatchMaxSize)
-	config.BindEnvAndSetDefault(prefix+"input_chan_size", constants.DefaultInputChanSize) // Only used by EP Forwarder for now, not used by logs
-	config.BindEnvAndSetDefault(prefix+"sender_backoff_factor", constants.DefaultLogsSenderBackoffFactor)
-	config.BindEnvAndSetDefault(prefix+"sender_backoff_base", constants.DefaultLogsSenderBackoffBase)
-	config.BindEnvAndSetDefault(prefix+"sender_backoff_max", constants.DefaultLogsSenderBackoffMax)
-	config.BindEnvAndSetDefault(prefix+"sender_recovery_interval", constants.DefaultForwarderRecoveryInterval)
-	config.BindEnvAndSetDefault(prefix+"sender_recovery_reset", false)
-	config.BindEnvAndSetDefault(prefix+"use_v2_api", true)
-	config.SetDefault(prefix+"dev_mode_no_ssl", false)
-}
-
 // pathExists returns true if the given path exists
 func pathExists(path string) bool {
 	_, err := os.Stat(path)
@@ -1192,24 +939,4 @@ func setNumWorkers(config pkgconfigmodel.Config) {
 		// update config with the actual effective number of workers
 		config.Set("check_runners", 1, pkgconfigmodel.SourceAgentRuntime)
 	}
-}
-
-func getPlatformDefault(platformValues map[string]interface{}) interface{} {
-	if pkgconfigenv.IsECSFargate() {
-		if val, found := platformValues["fargate"]; found {
-			return val
-		}
-	}
-	if pkgconfigenv.IsContainerized() {
-		if val, found := platformValues["container"]; found {
-			return val
-		}
-	}
-	if val, found := platformValues[runtime.GOOS]; found {
-		return val
-	}
-	if val, found := platformValues["other"]; found {
-		return val
-	}
-	return nil
 }
