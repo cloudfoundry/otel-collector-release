@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -34,6 +35,26 @@ const (
 
 type _Ctype_struct___0 struct { //nolint:revive //FIXME
 	Pad uint64
+}
+
+// MemoryInfoExStat is different between OSes
+//
+// On Darwin the fields match psutil's Process.memory_extras().
+type MemoryInfoExStat struct {
+	// PhysFootprint is the memory charged to the process by the kernel
+	// (ri_phys_footprint), which is what Activity Monitor shows as "Memory"
+	// and top as "MEM". It includes compressed and swapped-out dirty pages and
+	// excludes shared clean pages, so it can be larger or smaller than
+	// MemoryInfo().RSS.
+	PhysFootprint uint64 `json:"physFootprint"` // bytes
+	// PeakFootprint is the highest PhysFootprint over the life of the process
+	// (ri_lifetime_max_phys_footprint).
+	PeakFootprint uint64 `json:"peakFootprint"` // bytes
+}
+
+func (m MemoryInfoExStat) String() string {
+	s, _ := json.Marshal(m)
+	return string(s)
 }
 
 func pidsWithContext(_ context.Context) ([]int32, error) {
@@ -120,9 +141,10 @@ func (p *Process) UidsWithContext(_ context.Context) ([]uint32, error) {
 	}
 
 	// See: http://unix.superglobalmegacorp.com/Net2/newsrc/sys/ucred.h.html
-	userEffectiveUID := uint32(k.Eproc.Ucred.Uid)
+	uids := make([]uint32, 0, 3)
+	uids = append(uids, uint32(k.Eproc.Pcred.P_ruid), uint32(k.Eproc.Ucred.Uid), uint32(k.Eproc.Pcred.P_svuid))
 
-	return []uint32{userEffectiveUID}, nil
+	return uids, nil
 }
 
 func (p *Process) GidsWithContext(_ context.Context) ([]uint32, error) {
@@ -178,9 +200,11 @@ func (p *Process) NiceWithContext(_ context.Context) (int32, error) {
 	return int32(k.Proc.P_nice), nil
 }
 
-// rusageInfoV2 mirrors Darwin's struct rusage_info_v2 from sys/resource.h.
-// Only DiskIOBytesRead / DiskIOBytesWritten are used for IOCounters.
-type rusageInfoV2 struct {
+// rusageInfoV4 mirrors Darwin's struct rusage_info_v4 from sys/resource.h,
+// which extends rusage_info_v2 and rusage_info_v3 by appending fields.
+// IOCounters uses DiskIOBytesRead / DiskIOBytesWritten; MemoryInfoEx uses
+// PhysFootprint / LifetimeMaxPhysFootprint.
+type rusageInfoV4 struct {
 	UUID                [16]byte
 	UserTime            uint64
 	SystemTime          uint64
@@ -200,10 +224,29 @@ type rusageInfoV2 struct {
 	ChildElapsedAbstime uint64
 	DiskIOBytesRead     uint64
 	DiskIOBytesWritten  uint64
+	// rusage_info_v3
+	CPUTimeQosDefault         uint64
+	CPUTimeQosMaintenance     uint64
+	CPUTimeQosBackground      uint64
+	CPUTimeQosUtility         uint64
+	CPUTimeQosLegacy          uint64
+	CPUTimeQosUserInitiated   uint64
+	CPUTimeQosUserInteractive uint64
+	BilledSystemTime          uint64
+	ServicedSystemTime        uint64
+	// rusage_info_v4
+	LogicalWrites            uint64
+	LifetimeMaxPhysFootprint uint64
+	Instructions             uint64
+	Cycles                   uint64
+	BilledEnergy             uint64
+	ServicedEnergy           uint64
+	IntervalMaxPhysFootprint uint64
+	RunnableTime             uint64
 }
 
 // IOCountersWithContext returns cumulative disk I/O bytes for the process via
-// proc_pid_rusage(RUSAGE_INFO_V2).
+// proc_pid_rusage(RUSAGE_INFO_V4).
 //
 // Darwin only reports disk I/O, so only DiskReadBytes and DiskWriteBytes are
 // populated. ReadBytes/WriteBytes count all I/O including that served from
@@ -212,6 +255,39 @@ type rusageInfoV2 struct {
 //
 // Access may fail with ErrorNotPermitted for protected processes.
 func (p *Process) IOCountersWithContext(_ context.Context) (*IOCountersStat, error) {
+	usage, err := p.rusageV4()
+	if err != nil {
+		return nil, err
+	}
+
+	return &IOCountersStat{
+		DiskReadBytes:  usage.DiskIOBytesRead,
+		DiskWriteBytes: usage.DiskIOBytesWritten,
+	}, nil
+}
+
+// MemoryInfoExWithContext returns the current and the lifetime peak physical
+// footprint of the process via proc_pid_rusage(RUSAGE_INFO_V4).
+//
+// Access may fail with ErrorNotPermitted for protected processes.
+func (p *Process) MemoryInfoExWithContext(_ context.Context) (*MemoryInfoExStat, error) {
+	usage, err := p.rusageV4()
+	if err != nil {
+		return nil, err
+	}
+
+	return &MemoryInfoExStat{
+		PhysFootprint: usage.PhysFootprint,
+		PeakFootprint: usage.LifetimeMaxPhysFootprint,
+	}, nil
+}
+
+// rusageV4 calls proc_pid_rusage(RUSAGE_INFO_V4) for the process, mapping EPERM
+// to ErrorNotPermitted and ESRCH to ErrorProcessNotRunning.
+//
+// RUSAGE_INFO_V4 exists since macOS 10.13, and Go requires macOS 12 or later,
+// so no older flavor is needed as a fallback.
+func (p *Process) rusageV4() (*rusageInfoV4, error) {
 	funcs, err := loadProcFuncs()
 	if err != nil {
 		return nil, err
@@ -227,8 +303,8 @@ func (p *Process) IOCountersWithContext(_ context.Context) (*IOCountersStat, err
 	// dlsym and allocate in between, either of which can overwrite errno.
 	errnoPtr := funcs.lib.ErrnoLocation()
 
-	var usage rusageInfoV2
-	ret := funcs.lib.ProcPidRusage(p.Pid, common.RUSAGE_INFO_V2, unsafe.Pointer(&usage))
+	var usage rusageInfoV4
+	ret := funcs.lib.ProcPidRusage(p.Pid, common.RUSAGE_INFO_V4, unsafe.Pointer(&usage))
 	if ret != 0 {
 		switch errno := unix.Errno(*errnoPtr); errno {
 		case unix.EPERM:
@@ -240,10 +316,7 @@ func (p *Process) IOCountersWithContext(_ context.Context) (*IOCountersStat, err
 		}
 	}
 
-	return &IOCountersStat{
-		DiskReadBytes:  usage.DiskIOBytesRead,
-		DiskWriteBytes: usage.DiskIOBytesWritten,
-	}, nil
+	return &usage, nil
 }
 
 func (p *Process) ChildrenWithContext(ctx context.Context) ([]*Process, error) {
@@ -607,4 +680,83 @@ func (p *Process) NumFDsWithContext(_ context.Context) (int32, error) {
 	// Calculate actual number of FDs returned
 	numFDs := ret / sizeofProcFDInfo
 	return numFDs, nil
+}
+
+// EnvironWithContext returns the environment variables for the process.
+//
+// Known limitation: the returned slice can still contain XNU's "apple" strings
+// rather than only environment variables; see parseEnviron.
+//
+// For a cs_restricted process, the kernel truncates the buffer at the end of
+// argv, so this will return an empty slice with a nil error, indistinguishable
+// from a process with no environment. (Reading another user's process needs
+// root, but that already applies to Cmdline().)
+func (p *Process) EnvironWithContext(_ context.Context) ([]string, error) {
+	pargs, nargs, err := procArgs(p.Pid)
+	if err != nil {
+		return nil, err
+	}
+	// procArgs reads nargs as a 4-byte uint32; skip exactly those 4 bytes, the
+	// same way cmdlineSlice does.
+	return parseEnviron(pargs[4:], nargs), nil
+}
+
+// parseEnviron extracts envp from the kern.procargs2 buffer with the leading
+// nargs int already stripped. Layout:
+//
+//	exec_path \0 [padding \0...] argv[0] \0 ... argv[nargs-1] \0 envp[0] \0 ... envp[n] \0 [padding \0...] apple[0] \0 ...
+//
+// The buffer does not stop at the end of envp: XNU appends its own "apple"
+// strings (pfz=, stack_guard=, malloc_entropy=, ptr_munge=, main_stack=,
+// th_port= and friends) after it and p_argslen covers them too. Every one of
+// them is shaped KEY=VALUE, so they cannot be told apart from real environment
+// variables by content, and the end of envp has to be found positionally.
+//
+// Known limitation: the only boundary XNU leaves behind is the pointer
+// alignment padding it writes between envp and the apple strings, and that
+// padding is 0-7 bytes on a 64-bit process — zero whenever argv+envp already
+// ends aligned. Stopping at the first empty entry therefore drops the apple
+// strings in the common case but not always; psutil's psutil_proc_environ()
+// keys off the same boundary and has the same gap. Conversely an envp entry
+// that is itself an empty string leaves that same single NUL, so anything
+// behind it is dropped. Closing either half requires libgetargv-style
+// alignment math against the XNU exec layout, which is out of scope here.
+func parseEnviron(args []byte, nargs int) []string {
+	chunks := bytes.Split(args, []byte{0})
+	if len(chunks) <= 1 {
+		return nil
+	}
+
+	// Skip exec_path (chunks[0]) and the padding that follows it.
+	i := 1
+	for ; i < len(chunks) && len(chunks[i]) == 0; i++ {
+	}
+
+	if nargs > len(chunks)-i {
+		nargs = len(chunks) - i
+	}
+	if nargs < 0 {
+		nargs = 0
+	}
+
+	// Skip argv, leaving i at envp[0].
+	i += nargs
+	if i >= len(chunks) {
+		return nil
+	}
+
+	var envSlice []string
+	for ; i < len(chunks); i++ {
+		if len(chunks[i]) == 0 {
+			// Alignment padding: the end of envp, as far as it can be seen
+			// from here. See the known limitation above.
+			break
+		}
+		// An environment variable is KEY=VALUE, with a non-empty KEY.
+		if bytes.IndexByte(chunks[i], '=') > 0 {
+			envSlice = append(envSlice, string(chunks[i]))
+		}
+	}
+
+	return envSlice
 }
