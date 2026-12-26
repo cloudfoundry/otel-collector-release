@@ -7,7 +7,7 @@ require (
 	code.cloudfoundry.org/tlsconfig v0.76.0
 	github.com/google/go-cmp v0.7.0
 	github.com/onsi/ginkgo/v2 v2.37.0
-	github.com/onsi/gomega v1.45.0
+	github.com/onsi/gomega v1.47.3
 	go.opentelemetry.io/proto/otlp v1.12.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
